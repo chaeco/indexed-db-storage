@@ -3,43 +3,82 @@
 [![npm version](https://img.shields.io/npm/v/@chaeco/indexed-db-storage.svg)](https://www.npmjs.com/package/@chaeco/indexed-db-storage)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-English | [简体中文](./README.zh-CN.md)
+[简体中文](./README.zh-CN.md) · [Project site](https://chaeco.github.io/indexed-db-storage/en/) · [Install](#installation) · [Quick start](#quick-start) · [API](#api) · [Errors and recovery](#errors-and-recovery) · [Changelog](./CHANGELOG.md)
 
-A universal IndexedDB storage solution providing powerful persistent storage capabilities for the browser.
+TypeScript storage for browser IndexedDB: offline drafts, pending-sync queues and local caches with indexed queries and atomic writes across stores.
 
 **0.3.1:** Standalone write success now means the transaction committed. If a replacement import fails, the previous records stay intact. [Release notes](./CHANGELOG.md).
 
+<details open>
+<summary><strong>Architecture · From application calls to local transactions</strong></summary>
+
+```mermaid
+flowchart TD
+    App["Browser application"] --> API["IndexedDBStorage"]
+    API --> Init["init: open, inspect schema, upgrade"]
+    API --> Read["Read: primary key, index or cursor"]
+    API --> Write["Write: standalone or multi-store transaction"]
+    Init --> DB[("IndexedDB")]
+    Read --> DB
+    Write --> DB
+    DB --> Commit{"Write transaction committed?"}
+    Commit -->|Yes| Event["Local onWrite / optional cross-tab broadcast"]
+    Commit -->|No| Rollback["Rollback; no write event"]
+```
+
+Cross-tab notifications carry write events, not data uploads or replication. Stores must belong to the same database to share one transaction.
+
+</details>
+
 ## ✨ Features
 
+<details>
+<summary>Capabilities and boundaries</summary>
+
 - 🎯 **Universal Storage** - Stores structured-cloneable values supported by IndexedDB; functions and reactive proxies are not storable.
-- 🔍 **Powerful Querying** - Supports `where` conditions, multi-field sorting, custom filtering, and complex range queries. Range conditions are compiled to `IDBKeyRange` and pushed down to indexes (Dexie-style) whenever possible.
+- 🔍 **Powerful Querying** - Supports `where` conditions, multi-field sorting, custom filtering, and complex range queries. Range conditions are compiled to `IDBKeyRange` and pushed down to indexes (Dexie-style) when a matching index or inline key path can be used.
 - ⚡ **Bulk & Atomic Operations** - `bulkAdd`/`bulkPut`/`bulkDelete` in a single transaction, plus `runInTransaction` for atomic multi-step writes.
-- 📄 **Efficient Pagination** - Keyset pagination (`after`/`before`) for infinite scroll without the offset penalty.
+- 📄 **Efficient Pagination** - Keyset pagination (`after`/`before`) bounds the cursor by a known key, without skipping earlier rows using an offset.
 - 🔔 **Cross-Tab Events** - `onWrite` subscription with BroadcastChannel-based sync across tabs.
 - 🔒 **Type Safe** - Full TypeScript generic support for robust data handling.
-- 🔄 **Singleton Pattern** - Automatically manages instances based on `dbName` + `storeName` combinations, reusing connections for identical configurations.
+- 🔄 **Singleton Pattern** - Reuses the first instance for each `dbName` + `storeName`; destroy it before changing configuration.
 - 🧹 **Auto Cleanup** - Configurable data retention mechanisms based on capacity or age.
 - ⚙️ **Flexible Configuration & Migrations** - Customize `keyPath`, indexes, and other database settings. New or changed index definitions are applied automatically on the next `init()`, with an `onUpgrade` hook for data migrations. Connections auto-reopen after yielding to cross-tab upgrades (autoOpen).
 - 📦 **Zero Dependencies** - Lightweight design with no external dependencies.
 - 🚀 **Modern API** - Promise-based asynchronous API for seamless integration with `async/await`.
 - ✅ **Well Tested** - Tests cover commit/rollback, cross-store writes, blocked upgrades and query edge cases.
 
+</details>
+
 ## Installation
+
+<details open>
+<summary>Install the npm package</summary>
 
 ```bash
 npm install @chaeco/indexed-db-storage
 ```
 
+</details>
+
 ## Module Formats
 
-The package ships both **ESM** (`import`) and **CommonJS** (`require`) builds, usable in browsers, bundlers, SSR, and Node.js tooling:
+<details open>
+<summary>ESM, CommonJS and runtime requirements</summary>
+
+The package ships both **ESM** (`import`) and **CommonJS** (`require`) builds, for browser applications and package tooling. SSR can import the module, but calling `init()` requires IndexedDB; tests may supply a compatible implementation:
 
 ```typescript
 import { IndexedDBStorage } from '@chaeco/indexed-db-storage' // ESM
 const { IndexedDBStorage } = require('@chaeco/indexed-db-storage') // CommonJS
 ```
 
+</details>
+
 ## Quick Start
+
+<details open>
+<summary>Open, write, query and close a store</summary>
 
 ```typescript
 import { IndexedDBStorage } from '@chaeco/indexed-db-storage'
@@ -69,7 +108,7 @@ const storage = new IndexedDBStorage<User>(
 await storage.init()
 
 // Save data
-await storage.save({
+const id = await storage.save({
   name: 'John Doe',
   email: 'john@example.com',
   createdAt: Date.now()
@@ -79,26 +118,32 @@ await storage.save({
 const users = await storage.query({ limit: 10 })
 
 // Get single record
-const user = await storage.get(1)
+const user = await storage.get(id)
 
 // Update data
 await storage.update({
-  id: 1,
+  id: Number(id),
   name: 'Jane Doe',
   email: 'jane@example.com',
   createdAt: Date.now()
 })
 
 // Delete record
-await storage.delete(1)
+await storage.delete(id)
 
 // Clear all data
-await storage.clear()
+// await storage.clear()
+storage.destroy()
 ```
+
+</details>
 
 ## Advanced Usage
 
 ### Auto Cleanup Configuration
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // Storage with auto-cleanup
@@ -129,7 +174,12 @@ await storage.init()
  */
 ```
 
+</details>
+
 ### Custom Database Configuration
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 import { IndexedDBStorage } from '@chaeco/indexed-db-storage'
@@ -156,7 +206,12 @@ const storage = new IndexedDBStorage(
 await storage.init()
 ```
 
+</details>
+
 ### Querying with Indexes
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // Query by index
@@ -174,7 +229,12 @@ const expensiveProducts = await storage.query({
 })
 ```
 
+</details>
+
 ### Advanced Query (where conditions)
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // 1. Equality check
@@ -203,7 +263,12 @@ const results = await storage.query({
 
 For more details, see the [Advanced Query Documentation](./docs/advanced-query.md).
 
+</details>
+
 ### Bulk Operations
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // Insert many records in ONE transaction (all-or-nothing)
@@ -219,24 +284,34 @@ const deleted = await storage.bulkDelete([1, 2, 3])
 const found = await storage.getMany([1, 2, 3])
 ```
 
+</details>
+
 ### Atomic Transactions
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // All writes share one IDBTransaction — any failure rolls back everything.
 // Note: only await IDB requests inside the scope (see JSDoc for details).
 await storage.runInTransaction('readwrite', async tx => {
-  await tx.save(order)
-  await tx.update(inventory)
+  await tx.save(draft)
+  await tx.update({ ...existingDraft, archived: true })
 })
 ```
 
+</details>
+
 ### Keyset Pagination (infinite scroll)
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // First page
 const page1 = await storage.query({ limit: 20 })
 
-// Next page — no offset scan cost, constant per page
+// Next page — use the previous page’s final key; guard empty pages in the UI
 const page2 = await storage.query({ after: page1[page1.length - 1].id, limit: 20 })
 
 // Previous page (descending)
@@ -247,7 +322,12 @@ const prev = await storage.query({
 })
 ```
 
+</details>
+
 ### Streaming Iteration & Bulk Delete by Query
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // Stream through all records without loading everything into memory
@@ -258,11 +338,16 @@ await storage.iterate((user, key) => {
 // Delete by condition in one transaction (e.g. purge a conversation)
 await storage.deleteMany({ where: { field: 'channelId', operator: 'eq', value: channelId } })
 
-// Keys-only queries (no value deserialization)
+// Return primary keys; filters may still inspect record values
 const ids = await storage.queryKeys({ where: { field: 'active', operator: 'eq', value: true } })
 ```
 
+</details>
+
 ### Cross-Tab Write Events
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // Fires for local writes and writes from other tabs (BroadcastChannel)
@@ -275,7 +360,12 @@ const off = storage.onWrite(event => {
 off()
 ```
 
+</details>
+
 ### Storage Quota & Persistence
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // Ask the browser to keep this origin's storage (best-effort)
@@ -285,7 +375,12 @@ await IndexedDBStorage.requestPersistence()
 const { usage, quota } = (await IndexedDBStorage.estimate()) ?? {}
 ```
 
+</details>
+
 ### Data Migrations
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 const storage = new IndexedDBStorage<User>(
@@ -315,7 +410,12 @@ Only await IndexedDB requests inside `onUpgrade`. A thrown error or a rejected m
 
 Standalone writes resolve and notify listeners only after the transaction commits. Inside `runInTransaction`, each operation resolves at request success so you can enqueue more operations; await the outer promise to observe the commit.
 
+</details>
+
 ### Cross-Store Atomic Transactions
+
+<details>
+<summary>View example and notes</summary>
 
 ```typescript
 // One transaction spanning two stores of the same database
@@ -332,12 +432,66 @@ await orders.runInTransaction(
 )
 ```
 
+</details>
+
 ### Backup & Restore
 
+<details>
+<summary>View example and notes</summary>
+
 ```typescript
-const snapshot = await storage.exportData()      // all records
+const snapshot = await storage.exportData()      // all record values
 await storage.importData(snapshot, { clearBefore: true }) // atomic replacement: failure leaves the old records intact
 ```
+
+</details>
+
+## API
+
+<details>
+<summary>Public exports, operations and platform requirements</summary>
+
+The runtime export is `IndexedDBStorage`. Public types include `StorageOptions`, `StoreConfig`, `IndexConfig`, `CleanupConfig`, `UpgradeContext`, `QueryOptions`, `WhereCondition`, `QueryOperator`, `SortOption`, `IStorage`, `ITransactionScope` and `StorageWriteEvent`, plus the compatibility aliases `IndexedDBStorageOptions` and `IndexedDBQueryOptions`.
+
+| Area | API | Contract |
+| --- | --- | --- |
+| Lifecycle | `new IndexedDBStorage(options, storeConfig?)`, `init()`, `close()`, `destroy()`, `clearInstance()` | Await initialization; close releases the connection, destroy also removes instance reuse. |
+| Records | `save`, `update`, `delete`, `clear`, `get`, `count` | Save inserts; update replaces or inserts by primary key. |
+| Batch and transactions | `bulkAdd`, `bulkPut`, `bulkDelete`, `runInTransaction` | Independent bulk writes commit atomically; scoped requests remain composable until the outer transaction settles. |
+| Query | `query`, `getMany`, `queryKeys`, `iterate`, `deleteMany` | Keys are primary keys; predicates or custom filters can still require reading values. |
+| Data lifetime | `exportData`, `importData`, `cleanup`, `stopCleanupTimer` | In-line keys can round-trip; separately stored keys are not included in the export. |
+| Events and quota | `onWrite`, `requestPersistence`, `isPersistent`, `estimate` | BroadcastChannel and StorageManager are optional browser APIs. |
+
+See the [detailed API reference](./README.zh-CN.md#api-文档) for option fields and method signatures. Use a modern browser with IndexedDB or inject a compatible test implementation.
+
+</details>
+
+## Examples
+
+<details>
+<summary>Offline drafts, advanced queries, application logs and atomic writes</summary>
+
+- [Examples index](./examples/README.md)
+- [Basic CRUD](./examples/basic.html), [client logs](./examples/logger.html), [batch writes and transactions](./examples/bulk-transaction.html), [advanced queries](./examples/advanced-query.html)
+- [Advanced query guide](./docs/advanced-query.md)
+
+Other useful local data: shopping carts, chat history, upload metadata and single-device game saves. Use separate server sync when those records must travel between devices.
+
+</details>
+
+## Errors and recovery
+
+<details>
+<summary>Blocked upgrades, rollbacks and storage limits</summary>
+
+| Symptom | What to do |
+| --- | --- |
+| Another connection blocks the upgrade | Close competing connections and retry. The rejected attempt will not apply later. |
+| A request or migration fails | Observe the outer transaction result; keep network requests and timers outside the transaction. |
+| The value cannot be cloned | Extract plain, cloneable data (for example Vue's `toRaw`). Do not pass functions or proxies directly. |
+| Quota is exhausted or storage is cleared | Keep backups or sync. A persistence request is not a guarantee against data loss. |
+
+</details>
 
 ## License
 

@@ -18,7 +18,7 @@ import {
   getData,
   getManyData,
   iterateData,
-  deleteManyData,
+  deleteManyKeysData,
   queryKeysData,
   deleteData,
   clearAllData,
@@ -115,7 +115,7 @@ export class IndexedDBStorage<T = unknown> implements IStorage<T> {
           {
             // 连接被 versionchange 让位逻辑或其他外部原因关闭时，同步清空内部引用，
             // 避免 ensureInitialized() 在陈旧连接上继续操作
-            onClose: () => {
+            onClose: reconnect => {
               if (this.db === db) {
                 this.db = null
                 this.stopCleanupTimer()
@@ -123,6 +123,7 @@ export class IndexedDBStorage<T = unknown> implements IStorage<T> {
                 // 自动重连（Dexie autoOpen 语义）：让位后自动以新版本重新打开。
                 // 多 store 应用 schema 演进时（另一 store 的 init 触发升级），
                 // 本实例无需手动 re-init 即可继续工作。
+                if (!reconnect) return
                 this.init().catch((err: unknown) => {
                   console.warn('[IndexedDBStorage] Auto re-init after versionchange failed:', err)
                 })
@@ -167,7 +168,7 @@ export class IndexedDBStorage<T = unknown> implements IStorage<T> {
           this.cleanupManager.start()
         }
       } finally {
-        this.initPromise = null
+        if (this._initGeneration === generation) this.initPromise = null
       }
     })()
 
@@ -317,7 +318,9 @@ export class IndexedDBStorage<T = unknown> implements IStorage<T> {
    */
   async deleteMany(options?: QueryOptions<T>): Promise<number> {
     await this.ensureReady()
-    return deleteManyData<T>(this.db!, this.config.getStoreName(), options)
+    const keys = await deleteManyKeysData<T>(this.db!, this.config.getStoreName(), options)
+    if (keys.length) this.emitWrite('bulkDelete', keys)
+    return keys.length
   }
 
   /**
@@ -514,12 +517,16 @@ export class IndexedDBStorage<T = unknown> implements IStorage<T> {
    */
   async importData(items: T[], options?: { clearBefore?: boolean }): Promise<number> {
     await this.ensureReady()
-    if (options?.clearBefore) {
-      await clearAllData(this.db!, this.config.getStoreName())
-    }
-    const keys = await bulkPutData(this.db!, this.config.getStoreName(), items)
-
-    this.emitWrite('bulkPut', keys)
+    const clearBefore = options?.clearBefore === true
+    const keys = await bulkPutData(
+      this.db!,
+      this.config.getStoreName(),
+      items,
+      undefined,
+      clearBefore
+    )
+    if (clearBefore) this.emitWrite('clear')
+    if (keys.length || !clearBefore) this.emitWrite('bulkPut', keys)
     this.maybeTriggerCleanup()
 
     return keys.length

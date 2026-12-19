@@ -98,6 +98,10 @@ export class CleanupManager {
       const range = IDBKeyRange.upperBound(expiredTime)
       const request = index.openCursor(range)
       const deletedKeys: IDBValidKey[] = []
+      transaction.oncomplete = () => {
+        if (deletedKeys.length) this.onDeleted?.(deletedKeys)
+        resolve()
+      }
 
       request.onerror = () => reject(request.error)
 
@@ -107,9 +111,6 @@ export class CleanupManager {
           deletedKeys.push(cursor.primaryKey)
           cursor.delete()
           cursor.continue()
-        } else {
-          this.onDeleted?.(deletedKeys)
-          resolve()
         }
       }
     })
@@ -122,6 +123,11 @@ export class CleanupManager {
     return new Promise((resolve, reject) => {
       const store = openStore(this.db, this.storeName, 'readwrite', reject)
 
+      const deletedKeys: IDBValidKey[] = []
+      store.transaction.oncomplete = () => {
+        if (deletedKeys.length) this.onDeleted?.(deletedKeys)
+        resolve()
+      }
       const countRequest = store.count()
 
       countRequest.onerror = () => reject(countRequest.error)
@@ -138,7 +144,6 @@ export class CleanupManager {
           // 默认 openCursor() 按主键升序遍历，即优先删除最早插入的记录（FIFO）
           const request = store.openCursor()
           let deleted = 0
-          const deletedKeys: IDBValidKey[] = []
 
           request.onerror = () => reject(request.error)
 
@@ -149,13 +154,8 @@ export class CleanupManager {
               cursor.delete()
               deleted++
               cursor.continue()
-            } else {
-              this.onDeleted?.(deletedKeys)
-              resolve()
             }
           }
-        } else {
-          resolve()
         }
       }
     })

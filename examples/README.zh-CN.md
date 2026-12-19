@@ -54,7 +54,7 @@ npx serve .
 
 - keyset 分页（`after` 游标）实现无限滚动
 
-- `onWrite` 订阅（本地 + 跨标签页）与 `exportData` / `importData`
+- 事务提交后触发的 `onWrite`（本地和跨标签页），以及 `importData(snapshot, { clearBefore: true })` 原子替换：导入失败会保留原记录。
 
 ### basic.html - 基础 CRUD 操作
 

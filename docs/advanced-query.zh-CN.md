@@ -10,7 +10,7 @@
 | `gte` | 大于等于 | `{ field: 'age', operator: 'gte', value: 18 }` |
 | `lt` | 小于 | `{ field: 'price', operator: 'lt', value: 100 }` |
 | `lte` | 小于等于 | `{ field: 'stock', operator: 'lte', value: 10 }` |
-| `between` | 在范围内 | `{ field: 'age', operator: 'between', value: [18, 65] }` |
+| `between` | 包含两个端点；起点大于终点时无匹配，不自动交换 | `{ field: 'age', operator: 'between', value: [18, 65] }` |
 | `in` | 在数组中 | `{ field: 'category', operator: 'in', value: ['A', 'B'] }` |
 | `contains` | 包含（字符串） | `{ field: 'name', operator: 'contains', value: '李' }` |
 | `startsWith` | 开头匹配 | `{ field: 'email', operator: 'startsWith', value: 'admin' }` |

@@ -38,6 +38,31 @@ function wrapCloneError(err: unknown, op: string): unknown {
 }
 
 /**
+ * Let the transaction owner choose the success boundary. A request inside a
+ * caller's scope may be followed by another request; an independent write is
+ * not successful until the native transaction commits.
+ */
+function singleWrite<R>(
+  db: IDBDatabase,
+  storeName: string,
+  tx: IDBTransaction | undefined,
+  label: string,
+  enqueue: (store: IDBObjectStore) => IDBRequest<R>
+): Promise<R> {
+  return new Promise((resolve, reject) => {
+    const store = resolveStore(db, storeName, 'readwrite', reject, tx)
+    try {
+      const request = enqueue(store)
+      request.onerror = () => reject(wrapCloneError(request.error, label))
+      if (tx) request.onsuccess = () => resolve(request.result)
+      else store.transaction.oncomplete = () => resolve(request.result)
+    } catch (err) {
+      reject(wrapCloneError(err, label))
+    }
+  })
+}
+
+/**
  * 保存数据到 IndexedDB
  */
 export function saveData<T>(
@@ -46,15 +71,7 @@ export function saveData<T>(
   data: T,
   tx?: IDBTransaction
 ): Promise<IDBValidKey> {
-  return new Promise((resolve, reject) => {
-    const store = resolveStore(db, storeName, 'readwrite', reject, tx)
-    try {
-      resolve(reqToPromise(store.add(data)))
-    } catch (err) {
-      // structured clone 在请求创建时同步进行，克隆失败在此抛出
-      reject(wrapCloneError(err, 'save()'))
-    }
-  })
+  return singleWrite(db, storeName, tx, 'save()', store => store.add(data))
 }
 
 /**
@@ -68,14 +85,7 @@ export function updateData<T>(
   data: T,
   tx?: IDBTransaction
 ): Promise<IDBValidKey> {
-  return new Promise((resolve, reject) => {
-    const store = resolveStore(db, storeName, 'readwrite', reject, tx)
-    try {
-      resolve(reqToPromise(store.put(data)))
-    } catch (err) {
-      reject(wrapCloneError(err, 'update()'))
-    }
-  })
+  return singleWrite(db, storeName, tx, 'update()', store => store.put(data))
 }
 
 /**
@@ -162,15 +172,17 @@ export function bulkPutData<T>(
   db: IDBDatabase,
   storeName: string,
   items: T[],
-  tx?: IDBTransaction
+  tx?: IDBTransaction,
+  clearBefore = false
 ): Promise<IDBValidKey[]> {
-  if (items.length === 0) return Promise.resolve([])
+  if (items.length === 0 && !clearBefore) return Promise.resolve([])
 
   if (tx) {
     const store = tx.objectStore(storeName)
     const keys: IDBValidKey[] = new Array(items.length)
     let requests: Promise<void>[]
     try {
+      const cleared = clearBefore ? reqToPromise(store.clear()) : undefined
       requests = items.map(
         (item, i) =>
           new Promise<void>((res, rej) => {
@@ -182,6 +194,7 @@ export function bulkPutData<T>(
             request.onerror = () => rej(wrapCloneError(request.error, 'bulkPut()'))
           })
       )
+      if (cleared) requests.push(cleared)
     } catch (err) {
       return Promise.reject(wrapCloneError(err, 'bulkPut()'))
     }
@@ -193,6 +206,7 @@ export function bulkPutData<T>(
     const keys: IDBValidKey[] = new Array(items.length)
 
     try {
+      if (clearBefore) store.clear()
       items.forEach((item, i) => {
         const request = store.put(item)
         request.onsuccess = () => {
@@ -248,9 +262,14 @@ export function bulkDeleteData(
 
     const countBefore = store.count()
 
-    keys.forEach(key => {
-      store.delete(key)
-    })
+    try {
+      keys.forEach(key => store.delete(key))
+    } catch (err) {
+      // An invalid later key throws synchronously; earlier deletes are already queued.
+      store.transaction.abort()
+      reject(err)
+      return
+    }
 
     // countAfter 在所有 delete 之后入队，事务内按顺序执行，反映删除后的记录数
     const countAfter = store.count()
@@ -319,7 +338,7 @@ function hasKeyset(options: Pick<QueryOptions, 'after' | 'before'>): boolean {
 }
 
 /**
- * 解析游标源与有效 range（queryData / iterateData / deleteManyData / queryKeysData 共用）。
+ * 解析游标源与有效 range（queryData / iterateData / deleteManyKeysData / queryKeysData 共用）。
  *
  * 规则：
  * - 显式 `indexName` 时尊重之（source = 该索引），调用方的 range 绑定在该索引上；
@@ -881,10 +900,7 @@ export function deleteData(
   key: IDBValidKey,
   tx?: IDBTransaction
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const store = resolveStore(db, storeName, 'readwrite', reject, tx)
-    resolve(reqToPromise<undefined>(store.delete(key)).then(() => undefined))
-  })
+  return singleWrite(db, storeName, tx, 'delete()', store => store.delete(key))
 }
 
 /**
@@ -895,10 +911,7 @@ export function clearAllData(
   storeName: string,
   tx?: IDBTransaction
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const store = resolveStore(db, storeName, 'readwrite', reject, tx)
-    resolve(reqToPromise<undefined>(store.clear()).then(() => undefined))
-  })
+  return singleWrite(db, storeName, tx, 'clear()', store => store.clear())
 }
 
 /**
@@ -983,16 +996,18 @@ export function iterateData<T>(
  * 先用游标收集匹配记录的主键（cursor.primaryKey，与遍历源无关），
  * 再在同一事务内逐个删除。sort 时需要值参与比较，因此收集阶段保留 value。
  *
- * @returns 实际删除的记录数
+ * @returns 已删除的记录主键，供计数与提交通知使用
  */
-export function deleteManyData<T>(
+export function deleteManyKeysData<T>(
   db: IDBDatabase,
   storeName: string,
   options: QueryOptions<T> = {},
   tx?: IDBTransaction
-): Promise<number> {
+): Promise<IDBValidKey[]> {
   return new Promise((resolve, reject) => {
     const store = resolveStore(db, storeName, 'readwrite', reject, tx)
+    let deleted: IDBValidKey[] = []
+    if (!tx) store.transaction.oncomplete = () => resolve(deleted)
     const compiled = compileWhere(options.where)
     const { source, range } = resolveCursorSource(store, options, compiled)
 
@@ -1054,12 +1069,15 @@ export function deleteManyData<T>(
       }
 
       if (selected.length === 0) {
-        resolve(0)
+        if (tx) resolve([])
         return
       }
 
       Promise.all(selected.map(e => reqToPromise<undefined>(store.delete(e.key)))).then(
-        () => resolve(selected.length),
+        () => {
+          deleted = selected.map(entry => entry.key)
+          if (tx) resolve(deleted)
+        },
         err => reject(err)
       )
     }

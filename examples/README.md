@@ -56,4 +56,4 @@ Demonstrates:
 - `bulkAdd` / `getMany` / `deleteMany` in single transactions.
 - `runInTransaction` with cross-store atomic writes (`forStore`) and rollback.
 - Keyset pagination (`after` cursor) for infinite scroll.
-- `onWrite` subscription (local + cross-tab) and `exportData` / `importData`.
+- Commit-time `onWrite` notifications (local + cross-tab) and atomic replacement with `importData(snapshot, { clearBefore: true })`. A rejected replacement keeps the previous records.

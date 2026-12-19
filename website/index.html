@@ -47,7 +47,7 @@
             <span class="line"><span class="word">浏览器</span></span>
             <span class="line"><span class="word accent">持久化</span></span>
           </h1>
-          <p class="hero__lead reveal">通用 IndexedDB 存储方案：任何数据类型、强大查询、自动清理。Promise 异步 API，与 <code>async/await</code> 无缝集成。</p>
+          <p class="hero__lead reveal">通用 IndexedDB 存储方案：保存可结构化克隆的数据，按索引查询并自动清理；独立写入只在事务提交后通知成功。</p>
           <div class="hero__actions reveal">
             <a class="btn btn--solid" href="#install">安装 indexed-db-storage</a>
             <a class="btn btn--ghost" href="#demo">看用法 ↓</a>
@@ -112,12 +112,12 @@
           <span class="fact__label">运行时依赖</span>
         </div>
         <div class="fact">
-          <span class="fact__value" data-count="90">90</span>
+          <span class="fact__value" data-count="191">191</span>
           <span class="fact__label">测试用例</span>
         </div>
         <div class="fact">
-          <span class="fact__value fact__value--mono">any</span>
-          <span class="fact__label">支持任意数据类型</span>
+          <span class="fact__value fact__value--mono">IDB</span>
+          <span class="fact__label">浏览器原生存储</span>
         </div>
         <div class="fact">
           <span class="fact__value">100%</span>
@@ -238,8 +238,8 @@
       <div class="cta__box">
         <p class="eyebrow">开始使用</p>
         <h2 class="cta__title">浏览器数据，就该这么存。</h2>
-        <pre class="cta__cmd"><code>$ npm install github:chaeco/indexed-db-storage</code><span class="cta__cursor" aria-hidden="true"></span></pre>
-        <p class="cta__note">浏览器 · 零依赖 · 全 TypeScript · MIT</p>
+        <pre class="cta__cmd"><code>$ npm install @chaeco/indexed-db-storage</code><span class="cta__cursor" aria-hidden="true"></span></pre>
+        <p class="cta__note">v0.3.1 · 浏览器 · 零依赖 · TypeScript · MIT</p>
         <div class="cta__actions">
           <a class="btn btn--solid" href="https://github.com/chaeco/indexed-db-storage" target="_blank" rel="noopener">GitHub →</a>
           <a class="btn btn--ghost" href="https://github.com/chaeco/indexed-db-storage#readme" target="_blank" rel="noopener">阅读文档</a>

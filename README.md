@@ -7,9 +7,11 @@ English | [简体中文](./README.zh-CN.md)
 
 A universal IndexedDB storage solution providing powerful persistent storage capabilities for the browser.
 
+**0.3.1:** Standalone write success now means the transaction committed. If a replacement import fails, the previous records stay intact. [Release notes](./CHANGELOG.md).
+
 ## ✨ Features
 
-- 🎯 **Universal Storage** - Supports any data type, not limited to specific scenarios.
+- 🎯 **Universal Storage** - Stores structured-cloneable values supported by IndexedDB; functions and reactive proxies are not storable.
 - 🔍 **Powerful Querying** - Supports `where` conditions, multi-field sorting, custom filtering, and complex range queries. Range conditions are compiled to `IDBKeyRange` and pushed down to indexes (Dexie-style) whenever possible.
 - ⚡ **Bulk & Atomic Operations** - `bulkAdd`/`bulkPut`/`bulkDelete` in a single transaction, plus `runInTransaction` for atomic multi-step writes.
 - 📄 **Efficient Pagination** - Keyset pagination (`after`/`before`) for infinite scroll without the offset penalty.
@@ -20,12 +22,12 @@ A universal IndexedDB storage solution providing powerful persistent storage cap
 - ⚙️ **Flexible Configuration & Migrations** - Customize `keyPath`, indexes, and other database settings. New or changed index definitions are applied automatically on the next `init()`, with an `onUpgrade` hook for data migrations. Connections auto-reopen after yielding to cross-tab upgrades (autoOpen).
 - 📦 **Zero Dependencies** - Lightweight design with no external dependencies.
 - 🚀 **Modern API** - Promise-based asynchronous API for seamless integration with `async/await`.
-- ✅ **Well Tested** - 172 test cases with extensive coverage of core logic and edge cases.
+- ✅ **Well Tested** - Tests cover commit/rollback, cross-store writes, blocked upgrades and query edge cases.
 
 ## Installation
 
 ```bash
-npm install github:chaeco/indexed-db-storage
+npm install @chaeco/indexed-db-storage
 ```
 
 ## Module Formats
@@ -296,20 +298,22 @@ const storage = new IndexedDBStorage<User>(
     // Seed new databases (oldVersion === 0) or migrate old record shapes.
     onUpgrade: async ctx => {
       const store = ctx.tx.objectStore('users')
-      const all = await new Promise(resolve => {
+      const all = await new Promise<User[]>((resolve, reject) => {
         const req = store.getAll()
         req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error)
       })
-      for (const record of all) {
-        await store.put({ ...record, migratedAt: Date.now() })
-      }
+      // Queue native IDB requests synchronously; init() awaits the upgrade commit.
+      for (const record of all) store.put({ ...record, migratedAt: Date.now() })
     },
   }
   // ...
 )
 ```
 
-⚠️ Only await IndexedDB requests inside `onUpgrade`; non-IDB awaits let the upgrade transaction auto-commit (spec behavior).
+Only await IndexedDB requests inside `onUpgrade`. A thrown error or a rejected migration rolls back the schema, version and records. Waiting on unrelated work after the IDB queue drains aborts initialization; finish that work before calling `init()`. A blocked upgrade rejects without applying changes later. Close competing connections and call `init()` again.
+
+Standalone writes resolve and notify listeners only after the transaction commits. Inside `runInTransaction`, each operation resolves at request success so you can enqueue more operations; await the outer promise to observe the commit.
 
 ### Cross-Store Atomic Transactions
 
@@ -319,7 +323,10 @@ await orders.runInTransaction(
   'readwrite',
   async tx => {
     await tx.save(order)
-    await tx.forStore('stocks').put({ item: order.item, qty: stock.qty - 2 })
+    const stocks = tx.forStore<{ item: string; qty: number }>('stocks')
+    const stock = await stocks.get(order.item)
+    if (!stock || stock.qty < 2) throw new Error('Insufficient stock')
+    await stocks.update({ ...stock, qty: stock.qty - 2 })
   },
   { stores: ['stocks'] }
 )
@@ -329,7 +336,7 @@ await orders.runInTransaction(
 
 ```typescript
 const snapshot = await storage.exportData()      // all records
-await storage.importData(snapshot, { clearBefore: true }) // wipe + restore
+await storage.importData(snapshot, { clearBefore: true }) // atomic replacement: failure leaves the old records intact
 ```
 
 ## License

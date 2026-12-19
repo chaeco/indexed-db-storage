@@ -92,7 +92,9 @@
     function output(elementId, message) {
       const el = document.getElementById(elementId)
       const time = new Date().toLocaleTimeString()
-      el.innerHTML += `<pre>[${time}] ${message}</pre>`
+      const line = document.createElement('pre')
+      line.textContent = `[${time}] ${message}`
+      el.append(line)
       el.scrollTop = el.scrollHeight
     }
 
@@ -138,14 +140,14 @@
     window.demoTransaction = async function() {
       try {
         await ensureInit()
-        await stocks.put({ item: 'book', qty: 10 })
+        await stocks.update({ item: 'book', qty: 10 })
 
         await orders.runInTransaction(
           'readwrite',
           async tx => {
             await tx.save({ item: 'book', count: 2 })
             const stock = await tx.forStore('stocks').get('book')
-            await tx.forStore('stocks').put({ item: 'book', qty: stock.qty - 2 })
+            await tx.forStore('stocks').update({ item: 'book', qty: stock.qty - 2 })
           },
           { stores: ['stocks'] }
         )
@@ -161,17 +163,24 @@
       try {
         await ensureInit()
         const before = await orders.count()
-        await orders.runInTransaction(
-          'readwrite',
-          async tx => {
-            await tx.save({ item: 'broken-order' })
-            throw new Error('支付失败，模拟异常')
-          },
-          { stores: ['stocks'] }
-        )
+        try {
+          await orders.runInTransaction(
+            'readwrite',
+            async tx => {
+              await tx.save({ item: 'broken-order' })
+              throw new Error('支付失败，模拟异常')
+            },
+            { stores: ['stocks'] }
+          )
+        } catch (err) {
+          const after = await orders.count()
+          const label = before === after ? '事务失败已回滚' : '回滚核对失败'
+          output('tx-output', `${label}：${err.message}（订单数 ${before} → ${after}）`)
+          return
+        }
+        output('tx-output', '演示未通过：预期事务失败，却已提交')
       } catch (err) {
-        const after = await orders.count()
-        output('tx-output', `事务失败已回滚：${err.message}（订单数 ${before} → ${after}）`)
+        output('tx-output', `错误：${err.message}`)
       }
     }
 

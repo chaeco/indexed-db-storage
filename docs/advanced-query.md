@@ -14,7 +14,7 @@ This document provides a quick reference for the advanced query operators and us
 | `gte` | Greater than or equal to | `{ field: 'age', operator: 'gte', value: 18 }` |
 | `lt` | Less than | `{ field: 'price', operator: 'lt', value: 100 }` |
 | `lte` | Less than or equal to | `{ field: 'stock', operator: 'lte', value: 10 }` |
-| `between`| Within range (inclusive/exclusive by value) | `{ field: 'age', operator: 'between', value: [18, 65] }` |
+| `between`| Between both endpoints, inclusive | `{ field: 'age', operator: 'between', value: [18, 65] }` |
 | `in` | Value in array | `{ field: 'category', operator: 'in', value: ['A', 'B'] }` |
 | `contains`| String contains substring | `{ field: 'name', operator: 'contains', value: 'hn' }` |
 | `startsWith`| String starts with prefix | `{ field: 'email', operator: 'startsWith', value: 'admin' }` |
@@ -138,5 +138,5 @@ const results = await storage.query({
 ## Internal Details & Edge Cases
 
 - **NaN Handling**: `NaN` is not allowed in comparison operators (except `ne` for field checks) to prevent silent query failures. An error/warning will be logged.
-- **Inverted Ranges**: For `between`, if `start > end`, the library will swap them automatically and log a warning.
-- **Performance**: High-level filters (`where`, `filter`) are applied during cursor iteration. Sorting and pagination happen after retrieval from IndexedDB.
+- **Inverted Ranges**: For `between`, if `start > end`, the condition cannot match; the bounds are never swapped.
+- **Performance**: An eligible `where` condition can use an index range. A supported indexed sort can traverse the index directly; other sorts need the matching rows in memory.

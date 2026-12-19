@@ -31,6 +31,8 @@ Support sophisticated filtering, sorting, and pagination.
 
 ## Management & Lifecycle
 
+Standalone writes settle after commit. Inside a scoped transaction, individual requests may settle earlier: await the outer transaction for commit. A failed replacement import must leave the old records intact.
+
 ### Data Cleanup
 Configure backgrounds maintenance via the first argument (`Config`):
 - `maxRecords`: Maximum number of records allowed. Cleanup triggers at 100% and deletes down to a 90% watermark.
@@ -38,8 +40,8 @@ Configure backgrounds maintenance via the first argument (`Config`):
 - `cleanupInterval`: Run maintenance every X milliseconds (minimum 1000ms).
 
 ### Resource Cleanup
-- `storage.close()`: Closes the active database connection. Use this for standard cleanup.
-- `storage.destroy()`: Deletes the entire IndexedDB database from the browser. Use with caution.
+- `storage.close()`: Closes the connection and unsubscribes listeners; register new listeners after re-initialization.
+- `storage.destroy()`: Closes the connection and evicts the singleton from memory. It does not delete persisted records.
 
 ## Implementation Details for Agents
 - **Internal Helper: `getNestedValue`**: Securely accesses paths using `hasOwnProperty` to prevent prototype pollution.

@@ -91,99 +91,147 @@ function getIndexedDB() {
     }
     return idb;
 }
-function runUpgradeHook(hook, event, db, tx) {
-    if (!hook)
-        return;
-    const result = hook({
-        oldVersion: event.oldVersion,
-        newVersion: event.newVersion ?? db.version,
-        tx,
-        db,
-    });
-    if (result && typeof result.then === 'function') {
-        result.catch(err => {
-            console.error('[IndexedDBStorage] onUpgrade hook rejected. If the upgrade transaction already committed, the migration did not apply:', err);
-        });
-    }
-}
-async function initDatabase(dbName, storeConfig, hooks, targetVersion) {
+function openWithUpgrade(idb, name, version, upgrade) {
     return new Promise((resolve, reject) => {
-        let idb;
-        try {
-            idb = getIndexedDB();
-        }
-        catch (e) {
-            reject(e);
-            return;
-        }
-        const probeRequest = idb.open(dbName);
-        probeRequest.onerror = () => reject(probeRequest.error);
-        probeRequest.onupgradeneeded = event => {
-            createObjectStore(probeRequest.result, storeConfig);
-            if (probeRequest.transaction) {
-                try {
-                    runUpgradeHook(hooks?.onUpgrade, event, probeRequest.result, probeRequest.transaction);
-                }
-                catch (err) {
-                    reject(err);
-                    return;
-                }
-            }
+        const req = version === undefined ? idb.open(name) : idb.open(name, version);
+        let failure;
+        req.onblocked = () => {
+            failure ?? (failure = {
+                reason: new Error(`Database "${name}" ${version === undefined ? 'open' : 'upgrade to v' + version} is blocked. Close all other tabs or connections to this database and retry.`),
+            });
+            reject(failure.reason);
         };
-        probeRequest.onsuccess = () => {
-            const db = probeRequest.result;
-            const changes = diffSchemaChanges(db, storeConfig);
-            const hasVersionTarget = targetVersion !== undefined && targetVersion > db.version;
-            if (!changes && !hasVersionTarget) {
-                attachVersionchangeHandler(db, dbName, hooks?.onClose);
-                resolve(db);
+        req.onupgradeneeded = event => {
+            const tx = req.transaction;
+            if (failure) {
+                tx.abort();
                 return;
             }
-            const nextVersion = changes
-                ? Math.max(db.version + 1, targetVersion ?? 0)
-                : targetVersion;
-            db.close();
-            const upgradeRequest = idb.open(dbName, nextVersion);
-            upgradeRequest.onblocked = () => {
-                reject(new Error(`Database "${dbName}" upgrade to v${nextVersion} is blocked. ` +
-                    'Close all other tabs or connections to this database and retry.'));
-            };
-            upgradeRequest.onupgradeneeded = event => {
-                const upgradedDb = upgradeRequest.result;
-                if (changes) {
-                    if (changes.createStore) {
-                        if (!upgradedDb.objectStoreNames.contains(storeConfig.storeName)) {
-                            createObjectStore(upgradedDb, storeConfig);
-                        }
-                    }
-                    else if (upgradeRequest.transaction) {
-                        applyIndexChanges(upgradeRequest.transaction, storeConfig.storeName, changes.indexChanges);
-                    }
+            const abort = (reason) => {
+                failure ?? (failure = { reason });
+                try {
+                    tx.abort();
                 }
-                if (upgradeRequest.transaction) {
-                    try {
-                        runUpgradeHook(hooks?.onUpgrade, event, upgradedDb, upgradeRequest.transaction);
-                    }
-                    catch (err) {
-                        reject(err);
-                        return;
-                    }
+                catch {
                 }
             };
-            upgradeRequest.onsuccess = () => {
-                const db = upgradeRequest.result;
-                attachVersionchangeHandler(db, dbName, hooks?.onClose);
-                resolve(db);
-            };
-            upgradeRequest.onerror = () => reject(upgradeRequest.error);
+            try {
+                const pending = upgrade(event, req.result, tx);
+                if (pending)
+                    superviseMigration(tx, pending, abort);
+            }
+            catch (err) {
+                abort(err);
+            }
+        };
+        req.onerror = () => {
+            if (!failure && version !== undefined && req.error?.name === 'VersionError') {
+                resolve(openWithUpgrade(idb, name, undefined, upgrade));
+            }
+            else {
+                reject(failure ? failure.reason : req.error);
+            }
+        };
+        req.onsuccess = () => {
+            if (failure) {
+                req.result.close();
+                reject(failure.reason);
+            }
+            else {
+                resolve(req.result);
+            }
         };
     });
 }
-function diffSchemaChanges(db, config) {
+function superviseMigration(tx, pending, abort) {
+    let done = false;
+    let progressed = false;
+    let checkpoint;
+    const progress = (event) => {
+        if (event.target !== checkpoint)
+            progressed = true;
+    };
+    const stop = () => {
+        done = true;
+        tx.removeEventListener('abort', stop);
+        tx.removeEventListener('success', progress, true);
+        tx.removeEventListener('error', progress, true);
+    };
+    pending.then(stop, reason => {
+        stop();
+        abort(reason);
+    });
+    tx.addEventListener('success', progress, true);
+    tx.addEventListener('error', progress, true);
+    tx.addEventListener('abort', stop, { once: true });
+    const store = tx.objectStore(tx.objectStoreNames[0]);
+    const check = () => {
+        checkpoint = store.getKey(0);
+        checkpoint.onsuccess = () => {
+            if (done)
+                return;
+            if (!progressed) {
+                stop();
+                abort(new Error('onUpgrade must settle within the upgrade transaction; only await IndexedDB requests.'));
+                return;
+            }
+            progressed = false;
+            check();
+        };
+    };
+    check();
+}
+async function initDatabase(dbName, storeConfig, hooks, targetVersion) {
+    const idb = getIndexedDB();
+    let ranMigration = false;
+    const migrate = (event, db, tx) => {
+        ranMigration = true;
+        const changes = diffSchemaChanges(db, storeConfig, tx);
+        if (changes?.createStore)
+            createObjectStore(db, storeConfig);
+        else if (changes)
+            applyIndexChanges(tx, storeConfig.storeName, changes.indexChanges);
+        const finish = () => {
+            if (!db.objectStoreNames.contains(storeConfig.storeName)) {
+                throw new Error('The migration must preserve the configured store.');
+            }
+        };
+        const pending = hooks?.onUpgrade?.({
+            oldVersion: event.oldVersion,
+            newVersion: event.newVersion ?? db.version,
+            db,
+            tx,
+        });
+        if (pending)
+            return pending.then(finish);
+        finish();
+    };
+    let db = await openWithUpgrade(idb, dbName, targetVersion, migrate);
+    try {
+        for (;;) {
+            const changes = diffSchemaChanges(db, storeConfig);
+            if (!changes && (targetVersion === undefined || targetVersion <= db.version))
+                break;
+            if (ranMigration && changes)
+                throw new Error('The migration changed the configured schema.');
+            ranMigration = false;
+            const nextVersion = Math.max(db.version + (changes ? 1 : 0), targetVersion ?? 0);
+            db.close();
+            db = await openWithUpgrade(idb, dbName, nextVersion, migrate);
+        }
+        attachVersionchangeHandler(db, dbName, hooks?.onClose);
+        return db;
+    }
+    catch (err) {
+        db.close();
+        throw err;
+    }
+}
+function diffSchemaChanges(db, config, existingTx) {
     if (!db.objectStoreNames.contains(config.storeName)) {
         return { createStore: true, indexChanges: [] };
     }
-    const tx = db.transaction(config.storeName, 'readonly');
+    const tx = existingTx ?? db.transaction(config.storeName, 'readonly');
     const store = tx.objectStore(config.storeName);
     const indexChanges = [];
     for (const index of config.indexes ?? []) {
@@ -212,9 +260,10 @@ function applyIndexChanges(tx, storeName, changes) {
     }
 }
 function attachVersionchangeHandler(db, dbName, onClose) {
+    db.onclose = () => onClose?.(false);
     db.onversionchange = event => {
         db.close();
-        onClose?.();
+        onClose?.(event.newVersion !== null);
         console.warn(`[IndexedDBStorage] Database "${dbName}" received versionchange (v${event.oldVersion} -> v${event.newVersion}). ` +
             'This connection was closed automatically. Call init() again to reconnect if still needed.');
     };
@@ -303,6 +352,11 @@ class CleanupManager {
             const range = IDBKeyRange.upperBound(expiredTime);
             const request = index.openCursor(range);
             const deletedKeys = [];
+            transaction.oncomplete = () => {
+                if (deletedKeys.length)
+                    this.onDeleted?.(deletedKeys);
+                resolve();
+            };
             request.onerror = () => reject(request.error);
             request.onsuccess = () => {
                 const cursor = request.result;
@@ -311,16 +365,18 @@ class CleanupManager {
                     cursor.delete();
                     cursor.continue();
                 }
-                else {
-                    this.onDeleted?.(deletedKeys);
-                    resolve();
-                }
             };
         });
     }
     async enforceMaxRecords() {
         return new Promise((resolve, reject) => {
             const store = openStore(this.db, this.storeName, 'readwrite', reject);
+            const deletedKeys = [];
+            store.transaction.oncomplete = () => {
+                if (deletedKeys.length)
+                    this.onDeleted?.(deletedKeys);
+                resolve();
+            };
             const countRequest = store.count();
             countRequest.onerror = () => reject(countRequest.error);
             countRequest.onsuccess = () => {
@@ -330,7 +386,6 @@ class CleanupManager {
                     const toDelete = count - targetCount;
                     const request = store.openCursor();
                     let deleted = 0;
-                    const deletedKeys = [];
                     request.onerror = () => reject(request.error);
                     request.onsuccess = () => {
                         const cursor = request.result;
@@ -340,14 +395,7 @@ class CleanupManager {
                             deleted++;
                             cursor.continue();
                         }
-                        else {
-                            this.onDeleted?.(deletedKeys);
-                            resolve();
-                        }
                     };
-                }
-                else {
-                    resolve();
                 }
             };
         });
@@ -392,27 +440,27 @@ function wrapCloneError(err, op) {
     }
     return err;
 }
-function saveData(db, storeName, data, tx) {
+function singleWrite(db, storeName, tx, label, enqueue) {
     return new Promise((resolve, reject) => {
         const store = resolveStore(db, storeName, 'readwrite', reject, tx);
         try {
-            resolve(reqToPromise(store.add(data)));
+            const request = enqueue(store);
+            request.onerror = () => reject(wrapCloneError(request.error, label));
+            if (tx)
+                request.onsuccess = () => resolve(request.result);
+            else
+                store.transaction.oncomplete = () => resolve(request.result);
         }
         catch (err) {
-            reject(wrapCloneError(err, 'save()'));
+            reject(wrapCloneError(err, label));
         }
     });
 }
+function saveData(db, storeName, data, tx) {
+    return singleWrite(db, storeName, tx, 'save()', store => store.add(data));
+}
 function updateData(db, storeName, data, tx) {
-    return new Promise((resolve, reject) => {
-        const store = resolveStore(db, storeName, 'readwrite', reject, tx);
-        try {
-            resolve(reqToPromise(store.put(data)));
-        }
-        catch (err) {
-            reject(wrapCloneError(err, 'update()'));
-        }
-    });
+    return singleWrite(db, storeName, tx, 'update()', store => store.put(data));
 }
 function bulkAddData(db, storeName, items, tx) {
     if (items.length === 0)
@@ -459,14 +507,15 @@ function bulkAddData(db, storeName, items, tx) {
         store.transaction.oncomplete = () => resolve(keys);
     });
 }
-function bulkPutData(db, storeName, items, tx) {
-    if (items.length === 0)
+function bulkPutData(db, storeName, items, tx, clearBefore = false) {
+    if (items.length === 0 && !clearBefore)
         return Promise.resolve([]);
     if (tx) {
         const store = tx.objectStore(storeName);
         const keys = new Array(items.length);
         let requests;
         try {
+            const cleared = clearBefore ? reqToPromise(store.clear()) : undefined;
             requests = items.map((item, i) => new Promise((res, rej) => {
                 const request = store.put(item);
                 request.onsuccess = () => {
@@ -475,6 +524,8 @@ function bulkPutData(db, storeName, items, tx) {
                 };
                 request.onerror = () => rej(wrapCloneError(request.error, 'bulkPut()'));
             }));
+            if (cleared)
+                requests.push(cleared);
         }
         catch (err) {
             return Promise.reject(wrapCloneError(err, 'bulkPut()'));
@@ -485,6 +536,8 @@ function bulkPutData(db, storeName, items, tx) {
         const store = openStore(db, storeName, 'readwrite', reject);
         const keys = new Array(items.length);
         try {
+            if (clearBefore)
+                store.clear();
             items.forEach((item, i) => {
                 const request = store.put(item);
                 request.onsuccess = () => {
@@ -519,9 +572,14 @@ function bulkDeleteData(db, storeName, keys, tx) {
     return new Promise((resolve, reject) => {
         const store = openStore(db, storeName, 'readwrite', reject);
         const countBefore = store.count();
-        keys.forEach(key => {
-            store.delete(key);
-        });
+        try {
+            keys.forEach(key => store.delete(key));
+        }
+        catch (err) {
+            store.transaction.abort();
+            reject(err);
+            return;
+        }
         const countAfter = store.count();
         store.transaction.oncomplete = () => {
             resolve(countBefore.result - countAfter.result);
@@ -605,7 +663,9 @@ async function queryData(db, storeName, options = {}, tx) {
             };
         }
         else {
-            if (options.sort && !options.direction && tryIndexSortQuery(store, options, resolve, reject)) {
+            if (options.sort &&
+                !options.direction &&
+                tryIndexSortQuery(store, options, resolve, reject)) {
                 return;
             }
             if (options.direction) {
@@ -615,9 +675,7 @@ async function queryData(db, storeName, options = {}, tx) {
             const source = options.indexName ? store.index(options.indexName) : store;
             const effectiveRange = synthesizeKeysetRange(options);
             const offset = Math.max(0, Math.floor(options.offset ?? 0));
-            const fetchCount = options.limit !== undefined
-                ? offset + Math.max(0, Math.floor(options.limit))
-                : undefined;
+            const fetchCount = options.limit !== undefined ? offset + Math.max(0, Math.floor(options.limit)) : undefined;
             let request;
             if (effectiveRange !== null && fetchCount !== undefined) {
                 request = source.getAll(effectiveRange, fetchCount);
@@ -723,9 +781,7 @@ function compileRangeCondition(c) {
         case 'gte':
         case 'lt':
         case 'lte':
-            return isValidIDBKey(c.value)
-                ? compileSimpleBound(c.operator, c.value)
-                : null;
+            return isValidIDBKey(c.value) ? compileSimpleBound(c.operator, c.value) : null;
         case 'between': {
             if (!Array.isArray(c.value) || c.value.length !== 2)
                 return null;
@@ -919,16 +975,10 @@ function getManyData(db, storeName, keys, tx) {
     });
 }
 function deleteData(db, storeName, key, tx) {
-    return new Promise((resolve, reject) => {
-        const store = resolveStore(db, storeName, 'readwrite', reject, tx);
-        resolve(reqToPromise(store.delete(key)).then(() => undefined));
-    });
+    return singleWrite(db, storeName, tx, 'delete()', store => store.delete(key));
 }
 function clearAllData(db, storeName, tx) {
-    return new Promise((resolve, reject) => {
-        const store = resolveStore(db, storeName, 'readwrite', reject, tx);
-        resolve(reqToPromise(store.clear()).then(() => undefined));
-    });
+    return singleWrite(db, storeName, tx, 'clear()', store => store.clear());
 }
 function getCount(db, storeName, tx) {
     return new Promise((resolve, reject) => {
@@ -979,9 +1029,11 @@ function iterateData(db, storeName, options, onItem, tx) {
         };
     });
 }
-function deleteManyData(db, storeName, options = {}, tx) {
+function deleteManyKeysData(db, storeName, options = {}, tx) {
     return new Promise((resolve, reject) => {
         const store = resolveStore(db, storeName, 'readwrite', reject, tx);
+        let deleted = [];
+        store.transaction.oncomplete = () => resolve(deleted);
         const compiled = compileWhere(options.where);
         const { source, range } = resolveCursorSource(store, options, compiled);
         const offset = Math.max(0, Math.floor(options.offset ?? 0));
@@ -996,7 +1048,8 @@ function deleteManyData(db, storeName, options = {}, tx) {
             const cursor = request.result;
             if (cursor) {
                 const item = cursor.value;
-                if (matchesCompiled(item, compiled.conditions) && (!options.filter || options.filter(item))) {
+                if (matchesCompiled(item, compiled.conditions) &&
+                    (!options.filter || options.filter(item))) {
                     entries.push({ key: cursor.primaryKey, value: item });
                     if (noSort && limit !== undefined && entries.length >= offset + limit) {
                         finishDelete();
@@ -1030,10 +1083,11 @@ function deleteManyData(db, storeName, options = {}, tx) {
                 selected = selected.slice(offset, end);
             }
             if (selected.length === 0) {
-                resolve(0);
                 return;
             }
-            Promise.all(selected.map(e => reqToPromise(store.delete(e.key)))).then(() => resolve(selected.length), err => reject(err));
+            Promise.all(selected.map(e => reqToPromise(store.delete(e.key)))).then(() => {
+                deleted = selected.map(entry => entry.key);
+            }, err => reject(err));
         };
     });
 }
@@ -1126,11 +1180,13 @@ class IndexedDBStorage {
         this.initPromise = (async () => {
             try {
                 const db = await initDatabase(this.config.getDbName(), this.config.getStoreConfig(), {
-                    onClose: () => {
+                    onClose: reconnect => {
                         if (this.db === db) {
                             this.db = null;
                             this.stopCleanupTimer();
                             this.cleanupManager = undefined;
+                            if (!reconnect)
+                                return;
                             this.init().catch((err) => {
                                 console.warn('[IndexedDBStorage] Auto re-init after versionchange failed:', err);
                             });
@@ -1159,7 +1215,8 @@ class IndexedDBStorage {
                 }
             }
             finally {
-                this.initPromise = null;
+                if (this._initGeneration === generation)
+                    this.initPromise = null;
             }
         })();
         return this.initPromise;
@@ -1229,7 +1286,10 @@ class IndexedDBStorage {
     }
     async deleteMany(options) {
         await this.ensureReady();
-        return deleteManyData(this.db, this.config.getStoreName(), options);
+        const keys = await deleteManyKeysData(this.db, this.config.getStoreName(), options);
+        if (keys.length)
+            this.emitWrite('bulkDelete', keys);
+        return keys.length;
     }
     async queryKeys(options) {
         await this.ensureReady();
@@ -1342,11 +1402,12 @@ class IndexedDBStorage {
     }
     async importData(items, options) {
         await this.ensureReady();
-        if (options?.clearBefore) {
-            await clearAllData(this.db, this.config.getStoreName());
-        }
-        const keys = await bulkPutData(this.db, this.config.getStoreName(), items);
-        this.emitWrite('bulkPut', keys);
+        const clearBefore = options?.clearBefore === true;
+        const keys = await bulkPutData(this.db, this.config.getStoreName(), items, undefined, clearBefore);
+        if (clearBefore)
+            this.emitWrite('clear');
+        if (keys.length || !clearBefore)
+            this.emitWrite('bulkPut', keys);
         this.maybeTriggerCleanup();
         return keys.length;
     }

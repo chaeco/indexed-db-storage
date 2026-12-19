@@ -7,7 +7,7 @@ import type { IndexConfig, StoreConfig, UpgradeContext } from '../types/index'
 /** initDatabase 的回调集合 */
 export interface DatabaseHooks {
   /** 连接被 versionchange 让位或其他外部原因关闭时通知上层 */
-  onClose?: () => void
+  onClose?: (reconnect: boolean) => void
   /** 版本升级迁移钩子（在 schema 变更应用后、升级事务内执行） */
   onUpgrade?: (ctx: UpgradeContext) => void | Promise<void>
 }
@@ -28,148 +28,174 @@ function getIndexedDB(): IDBFactory {
   return idb
 }
 
-/**
- * 在升级事务内执行迁移钩子。
- *
- * - 同步抛出错误或迁移请求失败 → 升级事务 abort，init() 以该错误拒绝；
- * - 异步迁移的存活依赖"每个 await 都来自 IDB 请求"（规范行为），
- *   Promise 拒绝无法中止已提交的升级事务，仅记录错误。
+/** A native open cannot be cancelled while blocked. Remember that rejection
+ * so a later upgrade aborts before changing anything, or a late handle closes.
  */
-function runUpgradeHook(
-  hook: DatabaseHooks['onUpgrade'],
-  event: IDBVersionChangeEvent,
-  db: IDBDatabase,
-  tx: IDBTransaction
-): void {
-  if (!hook) return
+function openWithUpgrade(
+  idb: IDBFactory,
+  name: string,
+  version: number | undefined,
+  upgrade: (
+    event: IDBVersionChangeEvent,
+    db: IDBDatabase,
+    tx: IDBTransaction
+  ) => void | Promise<void>
+): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = version === undefined ? idb.open(name) : idb.open(name, version)
+    let failure: { reason: unknown } | undefined
 
-  // 钩子同步抛错：直接向上抛出（调用方 catch 后 reject init），
-  // 事件处理器异常会让升级事务自然中止
-  const result = hook({
-    oldVersion: event.oldVersion,
-    newVersion: event.newVersion ?? db.version,
-    tx,
-    db,
+    req.onblocked = () => {
+      failure ??= {
+        reason: new Error(
+          `Database "${name}" ${version === undefined ? 'open' : 'upgrade to v' + version} is blocked. Close all other tabs or connections to this database and retry.`
+        ),
+      }
+      reject(failure.reason)
+    }
+    req.onupgradeneeded = event => {
+      const tx = req.transaction!
+      if (failure) {
+        tx.abort()
+        return
+      }
+      const abort = (reason: unknown): void => {
+        failure ??= { reason }
+        try {
+          tx.abort()
+        } catch {
+          /* Already aborted by a failed request. */
+        }
+      }
+      try {
+        const pending = upgrade(event, req.result, tx)
+        if (pending) superviseMigration(tx, pending, abort)
+      } catch (err) {
+        abort(err)
+      }
+    }
+    req.onerror = () => {
+      // Lost a version race (or the requested minimum version is older).
+      if (!failure && version !== undefined && req.error?.name === 'VersionError') {
+        resolve(openWithUpgrade(idb, name, undefined, upgrade))
+      } else {
+        reject(failure ? failure.reason : req.error)
+      }
+    }
+    req.onsuccess = () => {
+      if (failure) {
+        req.result.close()
+        reject(failure.reason)
+      } else {
+        resolve(req.result)
+      }
+    }
   })
-  if (result && typeof result.then === 'function') {
-    result.catch(err => {
-      console.error(
-        '[IndexedDBStorage] onUpgrade hook rejected. If the upgrade transaction already committed, the migration did not apply:',
-        err
-      )
-    })
-  }
 }
 
 /**
- * 初始化 IndexedDB 数据库。
- *
- * 采用"先探测版本再按需升级"策略，避免硬编码版本号：
- * 1. 不带版本号打开数据库，获取当前版本（若不存在则以版本 1 创建）
- * 2. 若 store 缺失或索引配置有变化，以 currentVersion + 1 重新打开并在
- *    onupgradeneeded 中应用 schema 变更与迁移钩子
+ * An async migration may await IDB requests, not timers or network I/O. Queue
+ * one cheap checkpoint behind real requests so the browser cannot auto-commit
+ * in the gap before a rejected promise is observed. Only queue the next one
+ * when real IDB work progressed; a stalled callback aborts instead of spinning
+ * or silently committing a partial migration.
  */
+function superviseMigration(
+  tx: IDBTransaction,
+  pending: Promise<void>,
+  abort: (reason: unknown) => void
+): void {
+  let done = false
+  let progressed = false
+  let checkpoint: IDBRequest | undefined
+  const progress = (event: Event): void => {
+    if (event.target !== checkpoint) progressed = true
+  }
+  const stop = (): void => {
+    done = true
+    tx.removeEventListener('abort', stop)
+    tx.removeEventListener('success', progress, true)
+    tx.removeEventListener('error', progress, true)
+  }
+  pending.then(stop, reason => {
+    stop()
+    abort(reason)
+  })
+  tx.addEventListener('success', progress, true)
+  tx.addEventListener('error', progress, true)
+  tx.addEventListener('abort', stop, { once: true })
+  const store = tx.objectStore(tx.objectStoreNames[0])
+  const check = (): void => {
+    checkpoint = store.getKey(0)
+    checkpoint.onsuccess = () => {
+      if (done) return
+      if (!progressed) {
+        stop()
+        abort(
+          new Error(
+            'onUpgrade must settle within the upgrade transaction; only await IndexedDB requests.'
+          )
+        )
+        return
+      }
+      progressed = false
+      check()
+    }
+  }
+  check()
+}
+
+/** Probe the current version, then upgrade only if the schema or target version requires it. */
 export async function initDatabase(
   dbName: string,
   storeConfig: StoreConfig,
   hooks?: DatabaseHooks,
   targetVersion?: number
 ): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    let idb: IDBFactory
-    try {
-      idb = getIndexedDB()
-    } catch (e) {
-      reject(e)
-      return
-    }
-
-    // 不指定版本：若 DB 不存在则以版本 1 创建，否则以现有版本打开
-    const probeRequest = idb.open(dbName)
-
-    probeRequest.onerror = () => reject(probeRequest.error)
-
-    // 只有全新数据库才会触发此事件，在此处创建 store 即可
-    probeRequest.onupgradeneeded = event => {
-      createObjectStore(probeRequest.result, storeConfig)
-      // 全新数据库（oldVersion === 0）：迁移钩子可用于种子数据
-      if (probeRequest.transaction) {
-        try {
-          runUpgradeHook(hooks?.onUpgrade, event, probeRequest.result, probeRequest.transaction)
-        } catch (err) {
-          // 钩子同步抛错：以原始错误拒绝 init（升级事务随事件处理器异常自然中止）
-          reject(err)
-          return
-        }
+  const idb = getIndexedDB()
+  let ranMigration = false
+  const migrate = (
+    event: IDBVersionChangeEvent,
+    db: IDBDatabase,
+    tx: IDBTransaction
+  ): void | Promise<void> => {
+    ranMigration = true
+    const changes = diffSchemaChanges(db, storeConfig, tx)
+    if (changes?.createStore) createObjectStore(db, storeConfig)
+    else if (changes) applyIndexChanges(tx, storeConfig.storeName, changes.indexChanges)
+    const finish = (): void => {
+      if (!db.objectStoreNames.contains(storeConfig.storeName)) {
+        throw new Error('The migration must preserve the configured store.')
       }
     }
-
-    probeRequest.onsuccess = () => {
-      const db = probeRequest.result
-
-      // Schema diff：store 缺失或索引配置（新增/定义变化）需要升级
+    const pending = hooks?.onUpgrade?.({
+      oldVersion: event.oldVersion,
+      newVersion: event.newVersion ?? db.version,
+      db,
+      tx,
+    })
+    if (pending) return pending.then(finish)
+    finish()
+  }
+  let db = await openWithUpgrade(idb, dbName, targetVersion, migrate)
+  try {
+    for (;;) {
       const changes = diffSchemaChanges(db, storeConfig)
-      // 显式 version 目标：即使无 schema 变更也触发升级（供 onUpgrade 做纯数据迁移）
-      const hasVersionTarget = targetVersion !== undefined && targetVersion > db.version
-
-      if (!changes && !hasVersionTarget) {
-        attachVersionchangeHandler(db, dbName, hooks?.onClose)
-        resolve(db)
-        return
-      }
-
-      // 存在变更：以更高版本重新打开，在 onupgradeneeded 中应用 schema 变更与迁移钩子
-      const nextVersion = changes
-        ? Math.max(db.version + 1, targetVersion ?? 0)
-        : (targetVersion as number)
+      if (!changes && (targetVersion === undefined || targetVersion <= db.version)) break
+      if (ranMigration && changes) throw new Error('The migration changed the configured schema.')
+      ranMigration = false
+      const nextVersion = Math.max(db.version + (changes ? 1 : 0), targetVersion ?? 0)
       db.close()
-
-      const upgradeRequest = idb.open(dbName, nextVersion)
-
-      upgradeRequest.onblocked = () => {
-        reject(
-          new Error(
-            `Database "${dbName}" upgrade to v${nextVersion} is blocked. ` +
-              'Close all other tabs or connections to this database and retry.'
-          )
-        )
-      }
-
-      upgradeRequest.onupgradeneeded = event => {
-        const upgradedDb = upgradeRequest.result
-        if (changes) {
-          if (changes.createStore) {
-            if (!upgradedDb.objectStoreNames.contains(storeConfig.storeName)) {
-              createObjectStore(upgradedDb, storeConfig)
-            }
-          } else if (upgradeRequest.transaction) {
-            // 升级事务通过 upgradeRequest.transaction 获取（db.transaction 在升级期间为 null）
-            applyIndexChanges(
-              upgradeRequest.transaction,
-              storeConfig.storeName,
-              changes.indexChanges
-            )
-          }
-        }
-        if (upgradeRequest.transaction) {
-          try {
-            runUpgradeHook(hooks?.onUpgrade, event, upgradedDb, upgradeRequest.transaction)
-          } catch (err) {
-            // 钩子同步抛错：以原始错误拒绝 init（升级事务随事件处理器异常自然中止）
-            reject(err)
-            return
-          }
-        }
-      }
-
-      upgradeRequest.onsuccess = () => {
-        const db = upgradeRequest.result
-        attachVersionchangeHandler(db, dbName, hooks?.onClose)
-        resolve(db)
-      }
-      upgradeRequest.onerror = () => reject(upgradeRequest.error)
+      db = await openWithUpgrade(idb, dbName, nextVersion, migrate)
+      // A competing request may have won the same version for a different
+      // store. Do not return its schema as though our migration ran.
     }
-  })
+    attachVersionchangeHandler(db, dbName, hooks?.onClose)
+    return db
+  } catch (err) {
+    db.close()
+    throw err
+  }
 }
 
 /** store 缺失或索引配置变化 */
@@ -186,13 +212,17 @@ interface SchemaChanges {
  * - 同名索引的 keyPath/unique/multiEntry 与现有定义不一致 → 重建（deleteIndex + createIndex，
  *   索引数据由 IDB 自动重建，不影响记录本身）。
  */
-function diffSchemaChanges(db: IDBDatabase, config: StoreConfig): SchemaChanges | null {
+function diffSchemaChanges(
+  db: IDBDatabase,
+  config: StoreConfig,
+  existingTx?: IDBTransaction
+): SchemaChanges | null {
   if (!db.objectStoreNames.contains(config.storeName)) {
     return { createStore: true, indexChanges: [] }
   }
 
   // 索引元数据在事务开启时同步可用，无需等待异步结果
-  const tx = db.transaction(config.storeName, 'readonly')
+  const tx = existingTx ?? db.transaction(config.storeName, 'readonly')
   const store = tx.objectStore(config.storeName)
   const indexChanges: { index: IndexConfig; rebuild: boolean }[] = []
 
@@ -239,10 +269,15 @@ function applyIndexChanges(
  * 对方的 upgrade 会被永久阻塞。默认行为是自动关闭本连接释放锁；
  * onClose 回调（若提供）会收到通知，供上层同步内部状态。
  */
-function attachVersionchangeHandler(db: IDBDatabase, dbName: string, onClose?: () => void): void {
+function attachVersionchangeHandler(
+  db: IDBDatabase,
+  dbName: string,
+  onClose?: (reconnect: boolean) => void
+): void {
+  db.onclose = () => onClose?.(false)
   db.onversionchange = event => {
     db.close()
-    onClose?.()
+    onClose?.(event.newVersion !== null)
     console.warn(
       `[IndexedDBStorage] Database "${dbName}" received versionchange (v${event.oldVersion} -> v${event.newVersion}). ` +
         'This connection was closed automatically. Call init() again to reconnect if still needed.'

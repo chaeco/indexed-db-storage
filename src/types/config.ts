@@ -55,7 +55,7 @@ export interface StorageOptions {
    * 时也可用于种子数据。
    *
    * ⚠️ 与 runInTransaction 相同：ctx 内只允许 await IndexedDB 请求，
-   * await 非 IDB 异步操作会导致升级事务自动提交（IndexedDB 规范行为）。
+   * 若 IDB 请求队列已空而回调仍在等待非 IDB 操作，升级会中止。
    * 同步抛出错误或迁移请求失败会中止升级，init() 以该错误拒绝。
    */
   onUpgrade?: (ctx: UpgradeContext) => void | Promise<void>

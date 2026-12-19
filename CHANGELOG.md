@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-19
+
+### Fixed
+
+- Standalone writes resolve and emit events only after the native transaction commits. Scoped requests still resolve individually; await the outer transaction to confirm the batch.
+- Failed upgrades roll back the version, schema and data. A blocked open cannot silently apply an abandoned upgrade later: close the competing connection and retry explicitly.
+- Replacement imports clear and write in the same transaction. Invalid bulk-delete keys roll back the entire batch; successful bulk-delete events contain the records actually deleted.
+- Corrected the cross-store stock example, the npm installation command, and documentation for database lifetime and range filters.
+
+中文：独立写入在事务提交后才成功；升级或整批导入失败会保留原数据。关闭阻塞连接后须重新初始化。无需转换已有数据。
+
 ## [0.3.0] - 2026-09-05
 
 ### Changed

@@ -3,11 +3,15 @@
 [![npm version](https://img.shields.io/npm/v/@chaeco/indexed-db-storage.svg)](https://www.npmjs.com/package/@chaeco/indexed-db-storage)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
+[English](./README.md) | 简体中文
+
 通用 IndexedDB 存储解决方案，为浏览器端提供强大的持久化存储能力。
+
+**0.3.1：** 独立写入成功表示事务已提交；替换导入失败时会保留原记录。详见[更新日志](./CHANGELOG.md)。
 
 ## ✨ 特性
 
-- 🎯 **通用存储** - 支持任意数据类型，不限于特定场景
+- 🎯 **通用存储** - 支持 IndexedDB 可结构化克隆的数据；函数、响应式代理不能直接存储
 
 - 🔍 **强大查询** - 支持 where 条件、多字段排序、自定义过滤等高级查询；范围条件自动编译为 `IDBKeyRange` 下推到索引（Dexie 式优化）
 
@@ -29,12 +33,12 @@
 
 - 🚀 **现代化** - 基于 Promise 的异步 API
 
-- ✅ **测试完善** - 172 个测试用例，全量覆盖核心逻辑和边界情况
+- ✅ **测试完善** - 覆盖事务提交与回滚、跨 store 写入、升级阻塞及查询边界
 
 ## 安装
 
 ```bash
-npm install github:chaeco/indexed-db-storage
+npm install @chaeco/indexed-db-storage
 ```
 
 ## 模块格式
@@ -333,7 +337,9 @@ new IndexedDBStorage<T>(options: StorageOptions, storeConfig?: StoreConfig)
 
 - `version` (number, 可选) - 目标 schema 版本（正整数）。配置后 `init()` 以 `max(当前版本, 该版本)` 打开：即使没有 schema 变更也会触发升级事件，供 `onUpgrade` 做纯数据迁移
 
-- `onUpgrade` ((ctx: UpgradeContext) => void | Promise<void>, 可选) - 版本升级迁移钩子：在升级事务内、索引 schema 变更应用之后执行，用于旧数据结构迁移；全新数据库（oldVersion === 0）时可用于种子数据。⚠️ ctx 内只允许 await IndexedDB 请求；同步抛错或迁移请求失败会中止升级并使 `init()` 拒绝
+- `onUpgrade` ((ctx: UpgradeContext) => void | Promise<void>, 可选) - 版本升级迁移钩子：在升级事务内、索引 schema 变更应用之后执行，用于旧数据结构迁移；全新数据库（oldVersion === 0）时可用于种子数据。ctx 内只允许等待 IndexedDB 请求。抛错、Promise 拒绝或请求队列耗尽后仍等待其他操作时，升级回滚，版本、结构与数据保持原样。升级被其他连接阻塞时，本次失败的请求不会事后修改数据库；关闭占用连接后重新调用 `init()`。
+
+独立写操作在原生事务提交后才成功并通知监听器；`runInTransaction` 内部单项操作在请求成功时返回，以便继续排队。整个事务是否提交，以外层 Promise 为准。
 
 `storeConfig` (StoreConfig, 可选):
 
@@ -449,7 +455,7 @@ new IndexedDBStorage<T>(options: StorageOptions, storeConfig?: StoreConfig)
 
 #### `async importData(items, options?): Promise<number>`
 
-导入记录（单事务 bulkPut 覆盖写，内联 keyPath 主键保留）。`options.clearBefore: true` 时先清空再导入（全量恢复）。返回写入条数。
+导入记录（单事务 bulkPut 覆盖写，内联 keyPath 主键保留）。`options.clearBefore: true` 时在同一事务内清空再导入（全量恢复）；失败会保留旧记录。返回写入条数。
 
 #### `onWrite(listener): () => void`
 
@@ -468,7 +474,7 @@ new IndexedDBStorage<T>(options: StorageOptions, storeConfig?: StoreConfig)
 ```typescript
 await orders.runInTransaction('readwrite', async tx => {
   await tx.save(order)
-  await tx.forStore('stocks').put({ item: order.item, qty: 3 })
+  await tx.forStore('stocks').update({ item: order.item, qty: 3 })
 }, { stores: ['stocks'] })
 ```
 
